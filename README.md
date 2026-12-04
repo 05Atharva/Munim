@@ -2,6 +2,8 @@
 
 Munim is a personal Indian-market research companion. It gathers daily market bars and RSS headlines, compares them with earlier reports and notes, and sends two Telegram briefings each day. Each briefing explains the observed moves, plausible drivers, competing explanations and one thing to check in the next session.
 
+Munim is for research and education only and does not provide investment advice.
+
 GitHub Actions runs the Python jobs at **10:15 IST** and **18:15 IST** daily. The morning update uses timestamped five-minute Indian index bars when available, and the evening update covers the close. A Sunday job reviews the research notes at **10:00 IST**. On weekends, holidays or missing intraday data, the morning report uses the last available session and relevant news. Supabase stores reports, observed data, source evidence, notes and predictions. The model uses this memory in later runs without fine-tuning.
 
 ## Set up Supabase
@@ -78,8 +80,9 @@ Send `/help` to the bot. The first reply after idle time can take longer because
 ## Research inputs and memory
 
 - Yahoo Finance provides unofficial daily bars. The briefing labels equity session status and withholds provisional closes or non-equity bars with unverified settlement times from its analysis. The raw snapshot remains in Supabase.
+- Munim retries missing Nifty 50, Sensex and Nifty Bank closes once per report and names any that remain unavailable. The watch line uses levels 0.5% above or below the last completed provider close, rounded to two decimals. The digest logs watch-line fallback reasons and flags occurrences of rate-sensitive wording for source checks.
 - Reports use short sections with bold Telegram headings and clickable source references. A second Groq pass checks the draft against its evidence. If that review fails, the bot sends observed data only. Exchange-wide breadth, verified institutional flows, earnings calendars and company announcements still need dedicated data sources.
-- Original report snapshots, observations and source links are kept in Supabase. Repeating a similar note does not increase its confidence. Evidence-based confidence changes still depend on the model's interpretation. Predictions need independent verification before the scorecard changes.
+- Munim records each prediction's baseline, window and grading rule. A threshold needs to be at least 0.25% away from the last close in the forecast direction. GitHub Actions runs `grade` daily at **19:25 IST** using stored closes. A missing close needed to decide an outcome yields `unclear`. Historical claims without a recorded rule become `unclear` when due.
 - Recent reports and memory are sent to Groq when generating the next reply. The private Telegram chat can store explicitly provided preferences.
 
 ## Local verification
@@ -93,3 +96,5 @@ python -m pytest -q
 ```
 
 For a local preview, set `APP_ENV=development`, `ALLOW_LOCAL_STORE=1`, `DRY_RUN=1` and `GROQ_API_KEY` in the environment, then run `python -m bot.run evening`. The preview prints a report without sending it or writing memory.
+
+For an existing deployment, reapply [supabase_schema.sql](supabase_schema.sql) to enable prediction writes and grading. Briefings continue during the migration. Use `python -m bot.run grade` with `DRY_RUN=1` to preview outcomes without updating the scorecard.

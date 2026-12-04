@@ -7,13 +7,14 @@ on:
     - cron: "5 5 * * *"   # Morning fallback at 10:35 IST
     - cron: "45 12 * * *" # Evening every day at 18:15 IST
     - cron: "5 13 * * *"  # Evening fallback at 18:35 IST
+    - cron: "55 13 * * *" # Prediction grading every day at 19:25 IST
     - cron: "30 4 * * 0"  # Weekly memory review on Sunday at 10:00 IST
   workflow_dispatch:
     inputs:
       task:
         description: "Choose check for a no-send readiness test"
         type: choice
-        options: [check, morning, evening, consolidate]
+        options: [check, morning, evening, consolidate, grade]
         default: check
       scheduled_delivery:
         description: "Apply the delivery window when dispatched by an external scheduler"
@@ -59,11 +60,12 @@ jobs:
             case "$SCHEDULE" in
               "45 4 * * *"|"5 5 * * *") TASK=morning ;;
               "45 12 * * *"|"5 13 * * *") TASK=evening ;;
+              "55 13 * * *") TASK=grade ;;
               "30 4 * * 0") TASK=consolidate ;;
               *) echo "Unknown schedule" >&2; exit 1 ;;
             esac
           fi
           case "$TASK" in
-            check|morning|evening|consolidate) python -m bot.run "$TASK" ;;
+            check|morning|evening|consolidate|grade) python -m bot.run "$TASK" ;;
             *) echo "Unsupported task" >&2; exit 1 ;;
           esac

@@ -19,9 +19,11 @@ US_EQUITIES = {"S&P 500", "Nasdaq"}
 INDIAN_EQUITIES = {"Sensex", "India VIX"}
 NON_EQUITY_BARS = {"USD/INR", "Brent crude", "Gold (USD)", "US 10Y yield", "Dollar index"}
 OPENING_INDICES = ("Nifty 50", "Sensex", "Nifty Bank", "Nifty IT", "Nifty Metal")
+CORE_INDICES = ("Nifty 50", "Sensex", "Nifty Bank")
 INDIA_ZONE = "Asia/Kolkata"
 INDIA_OPEN = time(9, 15)
 BAR_INTERVAL = timedelta(minutes=5)
+COMPLETED_EQUITY_BARS = {"prior session", "after regular session; provider close"}
 
 # Yahoo Finance symbols. (name -> symbol)
 TICKERS = {
@@ -71,35 +73,53 @@ def _ticker_frame(raw, symbol: str):
 
 
 def fetch_quotes() -> dict:
-    """Fetch daily quotes in one batch. Values are explicitly labelled with source and timestamps."""
+    """Fetch daily quotes in a batch and retry each missing core index on its own."""
+    quotes = _download_daily_quotes(TICKERS)
+    for name in missing_core_closes(quotes):
+        retry = _download_daily_quotes({name: TICKERS[name]}).get(name)
+        if retry:
+            first_day = max(daily_closes(name, quotes.get(name)), default=date.min)
+            retry_day = max(daily_closes(name, retry), default=date.min)
+            if not quotes.get(name) or retry_day >= first_day:
+                quotes[name] = retry
+    return quotes
+
+
+def missing_core_closes(quotes: dict) -> list[str]:
+    days = {name: max(daily_closes(name, quotes.get(name)), default=None) for name in CORE_INDICES}
+    latest = max((day for day in days.values() if day), default=None)
+    return [name for name, day in days.items() if day is None or day < latest]
+
+
+def _download_daily_quotes(tickers: dict) -> dict:
     try:
         import yfinance as yf
-    except ImportError:
+        raw = yf.download(list(tickers.values()), period="10d", interval="1d", group_by="ticker",
+                          auto_adjust=False, progress=False, threads=True)
+    except Exception:
+        logger.warning("Daily price download unavailable for %s", ", ".join(tickers))
         return {}
     out = {}
-    try:
-        raw = yf.download(list(TICKERS.values()), period="10d", interval="1d", group_by="ticker",
-                          auto_adjust=False, progress=False, threads=True)
-        retrieved = datetime.now(timezone.utc).isoformat()
-        for name, sym in TICKERS.items():
-            try:
-                closes = _ticker_frame(raw, sym)["Close"].dropna()
-                if len(closes) < 2:
-                    continue
-                last, prev = float(closes.iloc[-1]), float(closes.iloc[-2])
-                if not prev:
-                    continue
-                out[name] = {"last": round(last, 2), "prev": round(prev, 2),
-                             "chg_pct": round((last - prev) / prev * 100, 2),
-                             "quote_time": str(closes.index[-1]), "previous_quote_time": str(closes.index[-2]),
-                             "retrieved_at": retrieved,
-                             "source": "Yahoo Finance (unofficial)", "period": "daily bar"}
-                if name == "US 10Y yield":
-                    out[name]["change_bps"] = round((last - prev) * 100, 1)
-            except Exception:
-                continue
-    except Exception:
+    retrieved = datetime.now(timezone.utc).isoformat()
+    if len(tickers) > 1 and raw.columns.nlevels == 1:
         return {}
+    for name, symbol in tickers.items():
+        try:
+            closes = _ticker_frame(raw, symbol)["Close"].dropna().sort_index()
+            if len(closes) < 2:
+                continue
+            last, prev = float(closes.iloc[-1]), float(closes.iloc[-2])
+            if not all(isfinite(level) and level > 0 for level in (last, prev)):
+                continue
+            out[name] = {"last": round(last, 2), "prev": round(prev, 2),
+                         "chg_pct": round((last - prev) / prev * 100, 2),
+                         "quote_time": str(closes.index[-1]), "previous_quote_time": str(closes.index[-2]),
+                         "retrieved_at": retrieved,
+                         "source": "Yahoo Finance (unofficial)", "period": "daily bar"}
+            if name == "US 10Y yield":
+                out[name]["change_bps"] = round((last - prev) * 100, 1)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
     return out
 
 
@@ -279,6 +299,51 @@ def bar_status(name: str, quote: dict) -> str:
     return "after regular session; provider close"
 
 
+def session_date(timestamp) -> date | None:
+    try:
+        return date.fromisoformat(timestamp[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def daily_closes(name: str, quote: dict | None) -> dict[date, float]:
+    """Use dated provider closes. A same-day provisional bar can only supply its prior close."""
+    if not isinstance(quote, dict):
+        return {}
+    day = session_date(quote.get("quote_time"))
+    previous_day = session_date(quote.get("previous_quote_time"))
+    last, previous = quote.get("last"), quote.get("prev")
+    closes = {}
+    if previous_day and day and previous_day < day and valid_level(previous):
+        closes[previous_day] = previous
+    completed = bar_status(name, quote) in COMPLETED_EQUITY_BARS
+    if name not in US_EQUITIES and not (name.startswith("Nifty ") or name in INDIAN_EQUITIES):
+        # For instruments without a configured session cutoff, wait for a later-dated retrieval.
+        retrieved_day = session_date(quote.get("retrieved_at"))
+        completed = bool(day and retrieved_day and day < retrieved_day)
+    if day and completed and valid_level(last):
+        closes[day] = last
+    return closes
+
+
+def valid_level(value) -> bool:
+    return type(value) in (int, float) and 0 < value < float("inf")
+
+
+def watch_candidates(quotes: dict) -> dict:
+    candidates = {}
+    for name, quote in quotes.items():
+        closes = daily_closes(name, quote)
+        if not closes:
+            continue
+        day = max(closes)
+        close = closes[day]
+        levels = {"lower": round(close * 0.995, 2), "upper": round(close * 1.005, 2)}
+        candidates[name] = {"day": day, "close": close,
+                            "levels": {side: level for side, level in levels.items() if level > 0 and level != close}}
+    return candidates
+
+
 def quote_move(name: str, quote: dict) -> str:
     last, change = quote["last"], quote["chg_pct"]
     if name == "US 10Y yield":
@@ -292,7 +357,7 @@ def quote_move(name: str, quote: dict) -> str:
 
 
 def format_snapshot(quotes: dict, headlines: list, max_headlines: int = 18, *, for_digest: bool = False,
-                    opening_quotes: dict | None = None) -> str:
+                    opening_quotes: dict | None = None, candidates: dict | None = None) -> str:
     lines = []
     if opening_quotes is not None:
         if opening_quotes:
@@ -304,6 +369,8 @@ def format_snapshot(quotes: dict, headlines: list, max_headlines: int = 18, *, f
     lines.append("MARKET LEVELS (daily bars vs previous bar; today's bar may be provisional):")
     if quotes:
         for name, q in quotes.items():
+            if not isinstance(q, dict) or not valid_level(q.get("last")):
+                continue
             status = bar_status(name, q)
             if for_digest and name in NON_EQUITY_BARS:
                 # These bars lack a verified fixing/settlement time. Keep them in the raw
@@ -314,7 +381,7 @@ def format_snapshot(quotes: dict, headlines: list, max_headlines: int = 18, *, f
                 lines.append(f"- {name}: {status}; no completed close from this bar.")
                 continue
             lines.append(f"- {name}: {quote_move(name, q)}; session={q.get('quote_time', 'unknown')[:10]}; {status}")
-        quote = next(iter(quotes.values()))
+        quote = next((q for q in quotes.values() if isinstance(q, dict) and valid_level(q.get("last"))), {})
         lines.append(f"Source: {quote.get('source', 'unknown')}; retrieved={quote.get('retrieved_at', 'unknown')}")
     else:
         lines.append("- (price data unavailable this run - say so, do not invent levels)")
@@ -322,7 +389,7 @@ def format_snapshot(quotes: dict, headlines: list, max_headlines: int = 18, *, f
                     "Nifty FMCG", "Nifty Energy", "Nifty PSU Bank", "Nifty Infrastructure"]
     available_sectors = [
         (name, quotes[name]["chg_pct"]) for name in sector_names
-        if name in quotes and not (for_digest and bar_status(name, quotes[name]).startswith("provisional"))
+        if quotes.get(name) and not (for_digest and bar_status(name, quotes[name]).startswith("provisional"))
     ]
     if available_sectors:
         ranked = sorted(available_sectors, key=lambda item: item[1], reverse=True)
@@ -331,6 +398,16 @@ def format_snapshot(quotes: dict, headlines: list, max_headlines: int = 18, *, f
     else:
         lines.append("SECTOR RELATIVE PERFORMANCE: unavailable this run.")
     lines.append("MARKET BREADTH: unavailable from the configured data sources; do not infer advance/decline breadth from index returns.")
+    if candidates is not None:
+        missing = missing_core_closes(quotes)
+        if missing:
+            lines.append("CORE CLOSES UNAVAILABLE FROM THE FEED: " + ", ".join(missing))
+        lines.append("WATCH CANDIDATES (instrument; last completed provider close; candidate ID and level):")
+        for name, candidate in candidates.items():
+            levels = ", ".join(f"{side}={level:,.2f}" for side, level in candidate["levels"].items())
+            lines.append(f"- {name} {candidate['close']:,.2f} on {candidate['day']}: {levels}")
+        if not candidates:
+            lines.append("- unavailable")
     lines.append("")
     lines.append("HEADLINES:")
     if headlines:

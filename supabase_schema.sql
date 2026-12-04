@@ -22,6 +22,19 @@ create table if not exists predictions (
   created_at timestamptz not null default now()
 );
 
+-- Existing claims retain their original text and dates. Grading fields apply to new predictions.
+alter table predictions
+  add column if not exists instrument text,
+  add column if not exists direction text check (direction in ('above', 'below', 'underperform')),
+  add column if not exists level numeric check (level > 0),
+  add column if not exists vs_instrument text,
+  add column if not exists rule text check (rule in ('any_close_in_window', 'close_on_check_by', 'close_on_window_end')),
+  add column if not exists issued_on date,
+  add column if not exists window_sessions int check (window_sessions between 1 and 21),
+  add column if not exists base_close numeric check (base_close > 0),
+  add column if not exists base_day date,
+  add column if not exists vs_base_close numeric check (vs_base_close > 0);
+
 create table if not exists digests (
   id bigint generated always as identity primary key,
   slot text not null check (slot in ('morning','evening')),
@@ -54,6 +67,7 @@ create table if not exists market_observations (
   observation jsonb not null default '{}',
   created_at timestamptz not null default now()
 );
+create index if not exists market_observations_day_idx on market_observations ((observation->>'day'));
 
 create table if not exists evidence (
   id bigint generated always as identity primary key,

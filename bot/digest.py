@@ -1,4 +1,5 @@
 """Twice-daily digest: gather data -> think with memory -> send to Telegram -> save what was learned."""
+import re
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
@@ -11,6 +12,7 @@ DELIVERY_WINDOWS = {
     "morning": (time(10, 15), time(11, 15)),
     "evening": (time(18, 15), time(19, 15)),
 }
+RATE_SENSITIVITY = re.compile(r"\brate[\s\-‐‑–]+sensitiv(?:e|ity)\b", re.IGNORECASE)
 
 
 def _scheduled_skip(slot: str, now: datetime, *, started: datetime | None = None) -> str | None:
@@ -55,7 +57,9 @@ def run_digest(cfg: Config, store, llm, slot: str, *, quotes=None, headlines=Non
     print(f"Market inputs: {len(quotes)} daily quotes, {len(opening_quotes or {})} intraday quotes, {len(headlines)} headlines")
     if not quotes and not headlines and not opening_quotes:
         raise RuntimeError("No market quotes or headlines fetched. Check the feeds and retry.")
-    snapshot = market_data.format_snapshot(quotes, headlines, for_digest=True, opening_quotes=opening_quotes)
+    candidates = market_data.watch_candidates(quotes)
+    snapshot = market_data.format_snapshot(quotes, headlines, for_digest=True, opening_quotes=opening_quotes,
+                                           candidates=candidates)
     title = f"{'Morning market update' if slot == 'morning' else 'Evening wrap'} · {now.strftime('%a %d %b')}"
 
     system = prompts.PERSONA.format(name=cfg.bot_name)
@@ -71,15 +75,20 @@ def run_digest(cfg: Config, store, llm, slot: str, *, quotes=None, headlines=Non
     result = llm.complete_json(system, user, temperature=0.25, max_tokens=2200)
     if not isinstance(result.get("market_context"), str) or not isinstance(result.get("possible_drivers"), list):
         raise LLMError("Model report is missing the market context or driver list.")
+    _, draft_watch_status = report.watch_line(result, candidates)
     _, draft_sources = report.prepare_report(result, headlines)
     try:
-        reviewed = report.review_report(llm, result, quotes, draft_sources, opening_quotes=opening_quotes)
+        reviewed = report.review_report(llm, result, quotes, draft_sources, opening_quotes=opening_quotes,
+                                        candidates=candidates)
+        _, reviewed_watch_status = report.watch_line(reviewed, candidates)
     except LLMError:
         print("Report review unavailable. Using observed data only.")
+        reviewed_watch_status = "unavailable"
         reviewed, result = {}, {}
     reviewed_headlines = [item if sid in draft_sources else {} for sid, item in enumerate(headlines, 1)]
     explanations, sources = report.prepare_report(reviewed, reviewed_headlines)
-    message = report.render_report(title, quotes, reviewed, explanations, sources, opening_quotes=opening_quotes)
+    message = report.render_report(title, quotes, reviewed, explanations, sources, opening_quotes=opening_quotes,
+                                   candidates=candidates)
 
     if cfg.dry_run:
         print(message)
@@ -106,7 +115,7 @@ def run_digest(cfg: Config, store, llm, slot: str, *, quotes=None, headlines=Non
     try:
         if send is None:
             telegram_message = report.render_report(title, quotes, reviewed, explanations, sources, html=True,
-                                                    opening_quotes=opening_quotes)
+                                                    opening_quotes=opening_quotes, candidates=candidates)
             send_message(cfg.telegram_token, cfg.telegram_chat_id, telegram_message, parse_mode="HTML")
         else:
             send(message)
@@ -114,6 +123,10 @@ def run_digest(cfg: Config, store, llm, slot: str, *, quotes=None, headlines=Non
         store.release_digest(digest_id)
         raise
     store.mark_digest_sent(digest_id)
+    print(f"Watch line {day} {slot}: draft={draft_watch_status}, review={reviewed_watch_status}, "
+          f"fallback={'yes' if reviewed_watch_status != 'valid' else 'no'}")
+    if RATE_SENSITIVITY.search(message):
+        print(f"Rate-sensitive wording {day} {slot}: cited source IDs {', '.join(map(str, sources)) or 'none'}")
     store.add_observation(observations)
     for item in headlines:
         store.add_evidence({"day": day, "slot": slot, **item})
@@ -126,5 +139,5 @@ def run_digest(cfg: Config, store, llm, slot: str, *, quotes=None, headlines=Non
         and any(type(sid) is int and sid in fresh_sources for sid in memory.model_list(note, "source_ids", 3))
     ]
     stats = memory.apply_learning(store, {**result, "new_notes": hypotheses}, today,
-                                  note_kinds=memory.VALID_KINDS - {"user"})
+                                  note_kinds=memory.VALID_KINDS - {"user"}, quotes=quotes)
     return {"message": message, "learning": stats}

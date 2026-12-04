@@ -9,10 +9,14 @@ Design (simple on purpose, no embeddings needed at this scale):
                    outcomes for the scorecard.
   * digests      - what it already told you (so it does not repeat itself and can refer back).
 """
+import logging
 import re
-from datetime import date, timedelta
+from datetime import date
 from typing import Optional
 
+from .grade import validate_prediction
+
+logger = logging.getLogger(__name__)
 VALID_KINDS = {"fact", "pattern", "lesson", "hypothesis", "user"}
 MAX_NOTE_CHARS = 420
 
@@ -64,6 +68,8 @@ def render_memory_context(store, max_notes: int = 28, query: str = "") -> str:
     if judged:
         lines.append(f"## My track record: {sc['right']} right, {sc['wrong']} wrong, {sc.get('unclear', 0)} unclear "
                      f"({100 * sc['right'] // judged}% hit rate). Stay humble accordingly.")
+    elif sc.get("unclear"):
+        lines.append(f"## My track record: {sc['unclear']} unclear. Hit rate unavailable.")
 
     return "\n".join(lines) if lines else "(Memory is empty - I am just starting out. Be curious, and say so.)"
 
@@ -94,7 +100,7 @@ def render_recent_observations(store, n: int = 5) -> str:
         selected = []
         for key in ("Nifty 50", "Nifty Bank", "Nifty Midcap 150", "Nifty Smallcap 250",
                     "Nifty Midcap 100", "Nifty Smallcap 100"):
-            if key in quotes:
+            if quotes.get(key):
                 quote = quotes[key]
                 selected.append(f"{key} {quote.get('chg_pct', 'n/a')}% [{quote.get('quote_time', 'unknown')[:10]}]")
         lines.append(f"- {day} {slot}: " + ("; ".join(selected) if selected else "no key quotes"))
@@ -107,11 +113,13 @@ def model_list(result: dict, key: str, limit: int) -> list:
     return value[:limit] if isinstance(value, list) else []
 
 
-def apply_learning(store, result: dict, today: Optional[date] = None, *, note_kinds=VALID_KINDS) -> dict:
+def apply_learning(store, result: dict, today: Optional[date] = None, *, note_kinds=VALID_KINDS,
+                   quotes: dict | None = None) -> dict:
     """Apply the structured learning output from the model. Everything is validated; a bad entry is skipped,
     never fatal."""
     today = today or date.today()
-    stats = {"new": 0, "reinforced": 0, "challenged": 0, "retired": 0, "predictions": 0, "resolved": 0}
+    stats = {"new": 0, "reinforced": 0, "challenged": 0, "retired": 0, "predictions": 0,
+             "predictions_rejected": 0}
 
     existing = store.active_notes(limit=300)
     touched_ids = set()
@@ -154,22 +162,23 @@ def apply_learning(store, result: dict, today: Optional[date] = None, *, note_ki
 
     # 3. new falsifiable predictions
     predictions = model_list(result, "predictions", 2)
+    if predictions and not store.prediction_schema_ready():
+        logger.warning("Skipping prediction writes until the Supabase schema migration is applied.")
+        return stats
     existing_predictions = {p["claim"].casefold() for p in store.open_predictions()} if predictions else set()
     for p in predictions:
         try:
-            claim = p.get("claim", "").strip()[:300]
-            if len(claim) < 12 or claim.casefold() in existing_predictions:
-                continue
-            check_by = date.fromisoformat(p.get("check_by", ""))
-            if not today <= check_by <= today + timedelta(days=21):
-                continue
-            store.add_prediction(claim, check_by.isoformat())
-            existing_predictions.add(claim.casefold())
-            stats["predictions"] += 1
-        except (TypeError, ValueError, AttributeError):
+            prediction = validate_prediction(p, today, quotes or {})
+            claim_key = prediction["claim"].casefold()
+            if claim_key in existing_predictions:
+                raise ValueError("duplicate open claim")
+        except ValueError as reason:
+            stats["predictions_rejected"] += 1
+            logger.info("Prediction rejected: %s", reason)
             continue
-
-    # Prediction outcomes are never accepted from the LLM. They must be verified independently by code or a human.
+        store.add_prediction(**prediction)
+        existing_predictions.add(claim_key)
+        stats["predictions"] += 1
 
     return stats
 

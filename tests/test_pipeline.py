@@ -54,18 +54,24 @@ def model_report(**updates):
 def test_digest_saves_learning_and_message(tmp_path):
     cfg, store = make(tmp_path)
     sent = []
+    today = datetime.now(ZoneInfo(cfg.timezone)).date()
+    session = (today - timedelta(days=1)).isoformat()
+    quotes = {"Nifty 50": {**QUOTES["Nifty 50"], "quote_time": session,
+                            "retrieved_at": f"{today}T13:00:00+00:00"}}
     llm = FakeLLM([model_report(
         new_notes=[
             {"kind": "hypothesis", "content": "Rupee weakness may coincide with selling in banks.",
              "tags": ["rupee"], "confidence": 0.5, "source_ids": [1]},
             {"kind": "pattern", "content": "Banks always fall when the rupee weakens.", "source_ids": [1]},
         ],
-        predictions=[{"claim": "Smallcap index will underperform Nifty over the next 5 sessions",
-                      "check_by": (date.today() + timedelta(days=7)).isoformat()}],
+        predictions=[{"claim": "Nifty 50 will close above 25,800 by the check date",
+                      "instrument": "Nifty 50", "direction": "above", "level": 25800,
+                      "rule": "close_on_check_by", "check_by": (today + timedelta(days=7)).isoformat()}],
     )])
-    out = run_digest(cfg, store, llm, "evening", quotes=QUOTES, headlines=HEADS, send=sent.append)
+    out = run_digest(cfg, store, llm, "evening", quotes=quotes, headlines=HEADS, send=sent.append)
     assert sent and "Nifty 50 25,482.45 (-1.23%)" in sent[0]
     assert out["learning"]["new"] == 1 and out["learning"]["predictions"] == 1
+    assert store.open_predictions()[0]["base_close"] == 25482.45
     assert len(store.recent_digests()) == 1
     # the fresh data must have reached the prompt, and the persona must forbid advice
     system, user, _ = llm.calls[0]
@@ -344,6 +350,23 @@ def test_digest_review_failure_sends_observations_without_unreviewed_analysis(tm
     assert "Nifty 50 25,482.45" in sent[0]
     assert "Banks and metals underperformed." not in sent[0]
     assert "The briefing has no source-backed explanation" in sent[0]
+
+
+def test_digest_logs_when_reviewer_clears_watch(tmp_path, monkeypatch, capsys):
+    cfg, store = make(tmp_path)
+    quotes = {
+        "Nifty 50": {"last": 25000, "chg_pct": 0, "quote_time": "2026-11-23",
+                     "retrieved_at": "2026-11-23T13:00:00+00:00"},
+        "Nifty Bank": {"last": 63000, "chg_pct": 0, "quote_time": "2026-11-23",
+                       "retrieved_at": "2026-11-23T13:00:00+00:00"},
+    }
+    draft = model_report(watch="Watch for Nifty 50 to close above 25,125.00.",
+                         watch_instrument="Nifty 50", watch_level_id="upper")
+    monkeypatch.setattr("bot.report.review_report",
+                        lambda *args, **kwargs: model_report(watch=""))
+    out = run_digest(cfg, store, FakeLLM([draft]), "evening", quotes=quotes, headlines=HEADS, send=lambda _: None)
+    assert "Compare Nifty Bank with the Nifty 50" in out["message"]
+    assert "draft=valid, review=empty, fallback=yes" in capsys.readouterr().out
 
 
 def test_recent_observations_are_available_to_memory(tmp_path):

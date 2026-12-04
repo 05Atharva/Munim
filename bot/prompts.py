@@ -90,17 +90,26 @@ TODAY: {today} ({weekday}), time slot: {slot}
    - possible_drivers: up to 2 short, qualified explanations, each with the headline IDs that support it.
      Use at most 3 distinct IDs in total. No inline citations, URLs or labels in the prose.
    - counterpoint: one short sentence about what conflicts with or limits the explanation, or an empty string.
-   - watch: one concrete check with the direction that would support or weaken the hypothesis. Use actual
-     units and direction, for example a move above 93 INR per USD would indicate a weaker rupee.
+   - watch: one concrete check using an instrument and level from WATCH CANDIDATES. Repeat the exact
+     instrument name and candidate level in the sentence and use "above" for upper or "below" for lower.
+     Include the units where applicable. Use only one numerical level. Set watch_instrument to the exact
+     instrument name and watch_level_id to the candidate ID. Leave all three empty if no candidate fits.
 2. Capture learning selectively. One session is insufficient to record a standing pattern. Return empty
    lists where evidence is thin.
    - new_notes: up to 2 provisional hypotheses. Include source IDs already used in the report. Keep
      confidence between 0.2 and 0.5, and write each note so it can be tested later.
    - reinforce_ids or challenge_ids: existing market notes that genuinely new evidence supports or
      contradicts. Omit these when the case relies on the same story, a stale quote or inference alone.
-   - predictions: up to 2 checkable claims with a benchmark, direction, and check_by date within 3 weeks.
-     Skip speculative predictions if no concrete check follows from the evidence. Independent verification
-     is required to grade predictions.
+   - predictions: up to 2 claims with an instrument listed in WATCH CANDIDATES and a check_by date 1 to
+     21 calendar days from today. Forecasts start with the first session after today. Use direction "above"
+     or "below" with a numeric level over 0.25% away from the baseline close, or "underperform" with
+     vs_instrument (another index from the same market) and a null level. Underperformance compares
+     percentage returns from the stated baseline closes to the target session close. Use "any_close_in_window"
+     for a threshold met on any close through check_by, or through window_sessions when provided. Use
+     "close_on_check_by" for the exact check_by date and leave window_sessions null. Use "close_on_window_end"
+     for the close on the Nth session and specify window_sessions. For an N-session claim, check_by is
+     the latest date allowed for that session. Use one of the two single-close rules for underperformance.
+     State the instrument, direction, threshold or comparison, and timing in claim. Skip speculative claims.
 
 Reply with ONLY a JSON object:
 {{
@@ -108,14 +117,19 @@ Reply with ONLY a JSON object:
   "possible_drivers": [{{"interpretation": "...", "source_ids": [1, 2]}}],
   "counterpoint": "...",
   "watch": "...",
+  "watch_instrument": "...",
+  "watch_level_id": "upper",
   "new_notes": [{{"kind": "hypothesis", "content": "...", "tags": ["..."], "confidence": 0.4, "source_ids": [1]}}],
   "reinforce_ids": [],
   "challenge_ids": [],
-  "predictions": [{{"claim": "...", "check_by": "YYYY-MM-DD"}}]
+  "predictions": [{{"claim": "...", "instrument": "...", "direction": "above", "level": null,
+                    "vs_instrument": null, "rule": "close_on_check_by",
+                    "window_sessions": null, "check_by": "YYYY-MM-DD"}}]
 }}"""
 
 VERIFY_REPORT = """Review this draft market briefing against the supplied evidence. Return corrected JSON
-with market_context, possible_drivers (each with interpretation and source_ids), counterpoint, watch and new_notes.
+with market_context, possible_drivers (each with interpretation and source_ids), counterpoint, watch,
+watch_instrument, watch_level_id and new_notes.
 Keep analysis that survives the checks. Remove or rewrite questionable sentences without adding new claims.
 
 - Check numerical direction, instrument, timing and whether a move is a completed close.
@@ -129,9 +143,10 @@ Keep analysis that survives the checks. Remove or rewrite questionable sentences
   but only mentions an equity move, report the FX or bond explanation with attribution. Explicitly drop
   any clause saying FX or bonds caused, pressured or drove equities unless the cited evidence supports it.
 - U.S. intraday or later moves are context only. Do not use them to explain an earlier Indian close.
-- Keep watch items as tests, not implied forecasts. A price threshold can show direction but cannot
-  establish who traded or why. A neutral comparison at the next close is acceptable. Omit a field's
-  prose when evidence is insufficient.
+- Keep the draft's watch instrument and candidate ID only if the sentence uses that exact instrument,
+  level, and direction from WATCH CANDIDATES. Keep watch items as tests. A price threshold can show
+  direction but cannot establish who traded or why. If the watch item fails, clear all three watch fields.
+  Omit a field's prose when evidence is insufficient.
 - Use plain text. Keep only source IDs already present in the draft. Under new_notes, retain only testable,
   explicitly tentative hypotheses supported by the reviewed briefing. Return an empty list for speculative
   causal claims or claims about a recurring pattern based on a single session.

@@ -92,19 +92,25 @@ class LocalStore:
             self._save()
 
     # predictions -----------------------------------------------------------
-    def add_prediction(self, claim: str, check_by: str) -> dict:
-        return self._insert("predictions", {"claim": claim, "check_by": check_by, "status": "open", "outcome_note": ""})
+    def prediction_schema_ready(self) -> bool:
+        return True
+
+    def add_prediction(self, claim: str, check_by: str, **fields) -> dict:
+        return self._insert("predictions", {"claim": claim, "check_by": check_by, "status": "open",
+                                            "outcome_note": "", **fields})
 
     def open_predictions(self) -> list:
         return [dict(r) for r in self.data["predictions"] if r["status"] == "open"]
 
-    def resolve_prediction(self, pred_id: int, status: str, note: str = "") -> None:
+    def resolve_prediction(self, pred_id: int, status: str, note: str = "") -> bool:
         with self._lock:
             for r in self.data["predictions"]:
-                if r["id"] == pred_id:
+                if r["id"] == pred_id and r["status"] == "open":
                     r["status"] = status
                     r["outcome_note"] = note
-            self._save()
+                    self._save()
+                    return True
+        return False
 
     def prediction_scorecard(self) -> dict:
         out = {"right": 0, "wrong": 0, "unclear": 0, "open": 0}
@@ -153,6 +159,10 @@ class LocalStore:
     def recent_observations(self, n: int = 5) -> list:
         return [dict(r) for r in self.data["observations"][-n:]][::-1]
 
+    def observations_between(self, first_day: str, last_day: str) -> list:
+        return [dict(r) for r in self.data["observations"]
+                if first_day <= (r["observation"].get("day") or "") <= last_day]
+
     def recent_digests(self, n: int = 4) -> list:
         sent = [r for r in self.data["digests"] if r.get("delivery_status", "sent") == "sent"]
         return [dict(r) for r in sent[-n:]][::-1]
@@ -174,19 +184,30 @@ class SupabaseStore:
         if not key.startswith("sb_secret_"):
             self.h["Authorization"] = f"Bearer {key}"
 
-    def _req(self, method: str, table: str, *, params=None, body=None, prefer: Optional[str] = None):
+    def _req(self, method: str, table: str, *, params=None, body=None, prefer: Optional[str] = None,
+             allow_missing_column: bool = False):
         headers = dict(self.h)
         if prefer:
             headers["Prefer"] = prefer
         r = requests.request(method, f"{self.base}/{table}", headers=headers, params=params,
                              data=json.dumps(body) if body is not None else None, timeout=30)
         if r.status_code >= 300:
+            if allow_missing_column and r.status_code == 400 and r.json().get("code") == "42703":
+                return None
             raise RuntimeError(f"Supabase {method} {table} failed (HTTP {r.status_code})")
         return r.json() if r.text else None
 
     def _insert(self, table: str, row: dict) -> dict:
         res = self._req("POST", table, body=row, prefer="return=representation")
         return res[0]
+
+    def _read_all(self, table: str, params: dict) -> list:
+        rows = []
+        last_id = 0
+        while page := self._req("GET", table, params={**params, "id": f"gt.{last_id}", "order": "id.asc"}):
+            rows.extend(page)
+            last_id = page[-1]["id"]
+        return rows
 
     # notes
     def add_note(self, kind, content, tags=None, confidence=0.5):
@@ -206,18 +227,25 @@ class SupabaseStore:
         self._req("PATCH", "notes", params={"id": f"eq.{note_id}"}, body=fields)
 
     # predictions
-    def add_prediction(self, claim, check_by):
-        return self._insert("predictions", {"claim": claim, "check_by": check_by, "status": "open"})
+    def prediction_schema_ready(self):
+        rows = self._req("GET", "predictions", params={"select": "vs_base_close", "limit": "0"},
+                         allow_missing_column=True)
+        return rows is not None
+
+    def add_prediction(self, claim, check_by, **fields):
+        return self._insert("predictions", {"claim": claim, "check_by": check_by, "status": "open", **fields})
 
     def open_predictions(self):
-        return self._req("GET", "predictions", params={"status": "eq.open", "order": "check_by.asc"})
+        return sorted(self._read_all("predictions", {"status": "eq.open"}), key=lambda row: row["check_by"])
 
     def resolve_prediction(self, pred_id, status, note=""):
-        self._req("PATCH", "predictions", params={"id": f"eq.{pred_id}"}, body={"status": status, "outcome_note": note})
+        rows = self._req("PATCH", "predictions", params={"id": f"eq.{pred_id}", "status": "eq.open"},
+                         body={"status": status, "outcome_note": note}, prefer="return=representation")
+        return bool(rows)
 
     def prediction_scorecard(self):
         out = {"right": 0, "wrong": 0, "unclear": 0, "open": 0}
-        for r in self._req("GET", "predictions", params={"select": "status"}):
+        for r in self._read_all("predictions", {"select": "id,status"}):
             out[r["status"]] = out.get(r["status"], 0) + 1
         return out
 
@@ -252,6 +280,11 @@ class SupabaseStore:
 
     def recent_observations(self, n=5):
         return self._req("GET", "market_observations", params={"order": "created_at.desc", "limit": str(n)})
+
+    def observations_between(self, first_day, last_day):
+        return self._read_all("market_observations", {
+            "and": f"(observation->>day.gte.{first_day},observation->>day.lte.{last_day})",
+        })
 
     def recent_digests(self, n=4):
         return self._req("GET", "digests", params={"delivery_status": "eq.sent", "order": "created_at.desc", "limit": str(n)})

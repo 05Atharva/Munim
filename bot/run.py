@@ -3,11 +3,14 @@
   python -m bot.run morning        # morning briefing
   python -m bot.run evening        # evening wrap
   python -m bot.run consolidate    # weekly memory clean-up
+  python -m bot.run grade          # grade predictions from stored closes
   python -m bot.run check         # verify credentials and market feeds without sending
   python -m bot.run chat-id       # show chat IDs for this bot's pending private messages
   python -m bot.run set-webhook https://your-service.onrender.com/telegram
 """
+import logging
 import sys
+from datetime import datetime, timezone
 from getpass import getpass
 
 from .config import Config
@@ -49,9 +52,16 @@ def main(argv=None) -> int:
             print(f"TELEGRAM_CHAT_ID={chat_id}")
         return 0
 
-    if cmd not in {"morning", "evening", "consolidate", "check"}:
+    if cmd not in {"morning", "evening", "consolidate", "check", "grade"}:
         print(__doc__)
         return 2
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if cmd == "grade":
+        from .grade import run_grading
+
+        cfg.validate_runtime()
+        print("Grading:", run_grading(make_store(cfg), datetime.now(timezone.utc), dry_run=cfg.dry_run))
+        return 0
     missing = [n for n, v in (("GROQ_API_KEY", cfg.groq_api_key),) if not v]
     if cmd == "check" or (cmd in {"morning", "evening"} and not cfg.dry_run):
         missing += [n for n, v in (("TELEGRAM_BOT_TOKEN", cfg.telegram_token),
